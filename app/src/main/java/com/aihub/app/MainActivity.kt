@@ -356,13 +356,12 @@ fun AiIcon(ai: Ai, size: Dp) {
             loading = { Mono(ai.name, size) },
             error = { Mono(ai.name, size) },
             success = {
-                Box(
-                    Modifier
+                SubcomposeAsyncImageContent(
+                    modifier = Modifier
                         .fillMaxSize()
                         .background(Color.White.copy(alpha = 0.94f))
-                        .padding(size * 0.2f),
-                    contentAlignment = Alignment.Center
-                ) { SubcomposeAsyncImageContent(modifier = Modifier.fillMaxSize()) }
+                        .padding(size * 0.2f)
+                )
             }
         )
     }
