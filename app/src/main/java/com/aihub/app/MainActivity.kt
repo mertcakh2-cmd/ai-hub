@@ -8,12 +8,17 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -25,11 +30,12 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -57,9 +63,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
@@ -75,6 +84,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -91,6 +101,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -100,6 +112,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -166,23 +179,72 @@ fun AiHubTheme(content: @Composable () -> Unit) {
     )
 }
 
+// ---------- helpers ----------
+
+fun openUrl(ctx: Context, url: String) {
+    try {
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "No browser found", Toast.LENGTH_SHORT).show()
+    }
+}
+
+fun launchApp(ctx: Context, pkg: String) {
+    try {
+        val i = ctx.packageManager.getLaunchIntentForPackage(pkg)
+        if (i != null) {
+            ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } else {
+            openUrl(ctx, "https://play.google.com/store/apps/details?id=" + pkg)
+        }
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "Could not open app", Toast.LENGTH_SHORT).show()
+    }
+}
+
+fun copyText(ctx: Context, text: String) {
+    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("model id", text))
+    Toast.makeText(ctx, "Copied " + text, Toast.LENGTH_SHORT).show()
+}
+
+fun themeColors(ai: Ai): List<Color> {
+    val h = (abs(ai.provider.hashCode()) % 360).toFloat()
+    return listOf(
+        Color.hsv(h, 0.75f, 0.95f),
+        Color.hsv((h + 40f) % 360f, 0.8f, 0.9f),
+        Color.hsv((h + 320f) % 360f, 0.7f, 0.95f),
+        Color.hsv((h + 180f) % 360f, 0.6f, 0.9f),
+        Color.hsv((h + 90f) % 360f, 0.7f, 0.8f)
+    )
+}
+
 // ---------- Liquid glass ----------
 
 private data class Blob(val c: Color, val x: Float, val y: Float, val k: Int, val ph: Float, val r: Float)
 
+private val BLOB_POS = listOf(
+    floatArrayOf(0.25f, 0.20f, 1f, 0.00f, 0.80f),
+    floatArrayOf(0.80f, 0.35f, 2f, 0.30f, 0.70f),
+    floatArrayOf(0.30f, 0.65f, 1f, 0.55f, 0.75f),
+    floatArrayOf(0.75f, 0.80f, 2f, 0.80f, 0.85f),
+    floatArrayOf(0.50f, 0.45f, 3f, 0.15f, 0.45f)
+)
+
+val DEFAULT_BLOBS = listOf(
+    Color(0xFF7C3AED), Color(0xFF06B6D4), Color(0xFFEC4899), Color(0xFF3B82F6), Color(0xFFF59E0B)
+)
+
 @Composable
-fun LiquidBackground() {
+fun LiquidBackground(colors: List<Color> = DEFAULT_BLOBS) {
     val t by rememberInfiniteTransition(label = "bg").animateFloat(
         0f, 1f, infiniteRepeatable(tween(24000, easing = LinearEasing)), label = "t"
     )
-    val blobs = remember {
-        listOf(
-            Blob(Color(0xFF7C3AED), 0.25f, 0.20f, 1, 0.00f, 0.80f),
-            Blob(Color(0xFF06B6D4), 0.80f, 0.35f, 2, 0.30f, 0.70f),
-            Blob(Color(0xFFEC4899), 0.30f, 0.65f, 1, 0.55f, 0.75f),
-            Blob(Color(0xFF3B82F6), 0.75f, 0.80f, 2, 0.80f, 0.85f),
-            Blob(Color(0xFFF59E0B), 0.50f, 0.45f, 3, 0.15f, 0.45f)
-        )
+    val blobs = remember(colors) {
+        colors.mapIndexed { i, c ->
+            val p = BLOB_POS[i % BLOB_POS.size]
+            Blob(c, p[0], p[1], p[2].toInt(), p[3], p[4])
+        }
     }
     Canvas(Modifier.fillMaxSize()) {
         drawRect(Brush.verticalGradient(listOf(Color(0xFF04050D), Color(0xFF0A0F2E), Color(0xFF12081F))))
@@ -226,7 +288,7 @@ fun Modifier.glass(
     )
 
 @Composable
-fun Modifier.pressable(onClick: () -> Unit): Modifier {
+fun Modifier.pressable(onLong: (() -> Unit)?, onClick: () -> Unit): Modifier {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val s by animateFloatAsState(
@@ -234,8 +296,16 @@ fun Modifier.pressable(onClick: () -> Unit): Modifier {
     )
     return this
         .graphicsLayer { scaleX = s; scaleY = s }
-        .clickable(interactionSource = src, indication = null, onClick = onClick)
+        .combinedClickable(
+            interactionSource = src,
+            indication = null,
+            onLongClick = onLong,
+            onClick = onClick
+        )
 }
+
+@Composable
+fun Modifier.pressable(onClick: () -> Unit): Modifier = this.pressable(null, onClick)
 
 fun genreColor(g: String): Color = when (g) {
     "Chat" -> Color(0xFF60A5FA)
@@ -298,7 +368,17 @@ fun AiIcon(ai: Ai, size: Dp) {
     }
 }
 
-// ---------- Pieces ----------
+// ---------- Small pieces ----------
+
+@Composable
+fun RoundBtn(label: String, size: Dp = 44.dp, onClick: () -> Unit) {
+    Box(
+        Modifier.pressable(onClick).size(size).glass(CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    }
+}
 
 @Composable
 fun Header(count: Int, status: String, loading: Boolean, onRefresh: () -> Unit) {
@@ -318,9 +398,10 @@ fun Header(count: Int, status: String, loading: Boolean, onRefresh: () -> Unit) 
                     fontWeight = FontWeight.ExtraBold
                 )
             )
-            AnimatedContent(targetState = count.toString() + " AIs  -  " + status, label = "st") {
-                Text(it, color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp)
-            }
+            Text(
+                count.toString() + " AIs  -  " + status,
+                color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp
+            )
         }
         Box(
             Modifier.pressable(onRefresh).size(46.dp).glass(CircleShape),
@@ -348,7 +429,9 @@ fun SearchBar(q: String, onChange: (String) -> Unit) {
         Icon(Icons.Default.Search, null, tint = Color.White.copy(alpha = 0.8f))
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f)) {
-            if (q.isEmpty()) Text("Search AIs, providers, genres...", color = Color.White.copy(alpha = 0.5f), fontSize = 15.sp)
+            if (q.isEmpty()) {
+                Text("Search AIs, providers, genres...", color = Color.White.copy(alpha = 0.5f), fontSize = 15.sp)
+            }
             BasicTextField(
                 value = q, onValueChange = onChange, singleLine = true,
                 textStyle = TextStyle(color = Color.White, fontSize = 16.sp),
@@ -455,7 +538,7 @@ fun Pill(g: String) {
 }
 
 @Composable
-fun AiCard(ai: Ai, index: Int, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun AiCard(ai: Ai, index: Int, modifier: Modifier = Modifier, onLong: () -> Unit, onClick: () -> Unit) {
     var show by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         delay((index.coerceAtMost(10) * 45).toLong())
@@ -464,6 +547,7 @@ fun AiCard(ai: Ai, index: Int, modifier: Modifier = Modifier, onClick: () -> Uni
     val p by animateFloatAsState(
         if (show) 1f else 0f, spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessLow), label = "in"
     )
+    val hasApp = appFor(ai) != null
     Row(
         modifier
             .fillMaxWidth()
@@ -471,7 +555,7 @@ fun AiCard(ai: Ai, index: Int, modifier: Modifier = Modifier, onClick: () -> Uni
                 alpha = p.coerceIn(0f, 1f)
                 translationY = (1f - p) * 80f
             }
-            .pressable(onClick)
+            .pressable(onLong, onClick)
             .glass()
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -481,8 +565,8 @@ fun AiCard(ai: Ai, index: Int, modifier: Modifier = Modifier, onClick: () -> Uni
         Column(Modifier.weight(1f)) {
             Text(ai.name, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                ai.provider + (if (ai.live) "  -  LIVE" else ""),
-                color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp
+                ai.provider + (if (hasApp) "  -  📱 has app" else "  -  ✨ glass theme") + (if (ai.live) "  -  LIVE" else ""),
+                color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(8.dp))
             StatBar("Smart", ai.smart, Color(0xFFA78BFA))
@@ -514,6 +598,203 @@ fun RowScope.Info(label: String, value: String) {
     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label, color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp)
         Text(value, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+fun Gauge(label: String, value: Int, color: Color) {
+    var go by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { go = true }
+    val f by animateFloatAsState(if (go) value / 100f else 0f, tween(1200, easing = FastOutSlowInEasing), label = "gauge")
+    Box(
+        Modifier.size(120.dp).glass(CircleShape, color, 1.2f),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.fillMaxSize().padding(8.dp)) {
+            val w = 10.dp.toPx()
+            drawArc(
+                color = Color.White.copy(alpha = 0.15f), startAngle = 0f, sweepAngle = 360f,
+                useCenter = false, style = Stroke(width = w, cap = StrokeCap.Round)
+            )
+            drawArc(
+                color = color, startAngle = -90f, sweepAngle = 360f * f.coerceIn(0f, 1f),
+                useCenter = false, style = Stroke(width = w, cap = StrokeCap.Round)
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(value.toString(), color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
+            Text(label, color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
+        }
+    }
+}
+
+// ---------- Screens for a selected AI ----------
+
+@Composable
+fun AppScreen(ai: Ai, app: AppInfo, onBack: () -> Unit, onInfo: () -> Unit) {
+    val ctx = LocalContext.current
+    var web by remember { mutableStateOf<WebView?>(null) }
+    var prog by remember { mutableFloatStateOf(0f) }
+    BackHandler {
+        val w = web
+        if (w != null && w.canGoBack()) w.goBack() else onBack()
+    }
+    DisposableEffect(Unit) { onDispose { web?.destroy() } }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            Modifier
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .fillMaxWidth()
+                .glass(RoundedCornerShape(28.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RoundBtn("✕", 40.dp) { onBack() }
+            Spacer(Modifier.width(8.dp))
+            AiIcon(ai, 34.dp)
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(ai.provider, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(ai.name, color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            RoundBtn("↻", 40.dp) { web?.reload() }
+            Spacer(Modifier.width(6.dp))
+            RoundBtn("🌐", 40.dp) { openUrl(ctx, app.url) }
+            val pk = app.pkg
+            if (pk != null) {
+                Spacer(Modifier.width(6.dp))
+                RoundBtn("📱", 40.dp) { launchApp(ctx, pk) }
+            }
+            Spacer(Modifier.width(6.dp))
+            RoundBtn("i", 40.dp) { onInfo() }
+        }
+        Box(Modifier.fillMaxWidth().height(3.dp)) {
+            if (prog > 0.01f && prog < 0.99f) {
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(prog)
+                        .background(Brush.horizontalGradient(listOf(Color(0xFF8B5CF6), Color(0xFF22D3EE))))
+                )
+            }
+        }
+        AndroidView(
+            modifier = Modifier.weight(1f).fillMaxWidth().navigationBarsPadding(),
+            factory = { c ->
+                WebView(c).apply {
+                    setBackgroundColor(android.graphics.Color.parseColor("#05060F"))
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.loadWithOverviewMode = true
+                    settings.useWideViewPort = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    webViewClient = WebViewClient()
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            prog = newProgress / 100f
+                        }
+                    }
+                    loadUrl(app.url)
+                    web = this
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun ThemeScreen(ai: Ai, onBack: () -> Unit, onInfo: () -> Unit) {
+    val ctx = LocalContext.current
+    val cols = remember(ai) { themeColors(ai) }
+    val accent = cols[0]
+    BackHandler(onBack = onBack)
+    val spin by rememberInfiniteTransition(label = "spin").animateFloat(
+        0f, 360f, infiniteRepeatable(tween(14000, easing = LinearEasing)), label = "spinv"
+    )
+    val pulse by rememberInfiniteTransition(label = "pl").animateFloat(
+        1f, 1.06f, infiniteRepeatable(tween(1600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "plv"
+    )
+    Box(Modifier.fillMaxSize()) {
+        LiquidBackground(cols)
+        Column(
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RoundBtn("✕") { onBack() }
+                Spacer(Modifier.weight(1f))
+                Text(ai.provider + " liquid glass theme", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                RoundBtn("i") { onInfo() }
+            }
+            Spacer(Modifier.height(28.dp))
+            Box(
+                Modifier.graphicsLayer { scaleX = pulse; scaleY = pulse },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(210.dp)
+                        .graphicsLayer { rotationZ = spin; alpha = 0.6f }
+                        .background(Brush.sweepGradient(listOf(cols[0], cols[1], cols[2], cols[3], cols[0])), CircleShape)
+                )
+                Box(Modifier.size(176.dp).glass(CircleShape, a = 1.6f), contentAlignment = Alignment.Center) {
+                    AiIcon(ai, 112.dp)
+                }
+            }
+            Spacer(Modifier.height(22.dp))
+            Text(
+                ai.name,
+                style = TextStyle(
+                    brush = Brush.linearGradient(listOf(Color.White, accent)),
+                    fontSize = 34.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    textAlign = TextAlign.Center
+                )
+            )
+            Text(ai.provider + (if (ai.live) "  -  LIVE" else ""), color = Color.White.copy(alpha = 0.7f), fontSize = 15.sp)
+            Spacer(Modifier.height(12.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) { ai.genres.forEach { Pill(it) } }
+            Spacer(Modifier.height(18.dp))
+            Text(
+                ai.desc,
+                color = Color.White.copy(alpha = 0.9f), fontSize = 14.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().glass(RoundedCornerShape(24.dp), accent, 1.2f).padding(18.dp)
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Gauge("SMART", ai.smart, accent)
+                Gauge("SPEED", ai.speed, cols[3])
+            }
+            Spacer(Modifier.height(18.dp))
+            Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp), accent, 1.2f).padding(14.dp)) {
+                Info("Context", ai.ctx)
+                Info("Price", ai.price)
+                Info("Source", if (ai.live) "Live" else "Curated")
+            }
+            Spacer(Modifier.height(18.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                GlassButton(if (ai.live) "Chat" else "Website", accent, Modifier.weight(1f)) { openUrl(ctx, ai.url) }
+                GlassButton("Copy ID", cols[3], Modifier.weight(1f)) { copyText(ctx, ai.mid) }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "No official app for this AI, so it gets its own liquid glass space.",
+                color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp, textAlign = TextAlign.Center
+            )
+        }
     }
 }
 
@@ -569,22 +850,14 @@ fun Detail(ai: Ai, onClose: () -> Unit) {
             }
             Spacer(Modifier.height(16.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                GlassButton(if (ai.live) "Chat" else "Open site", Color(0xFF8B5CF6), Modifier.weight(1f)) {
-                    try {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ai.url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (e: Exception) {
-                        Toast.makeText(ctx, "No browser found", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                GlassButton("Copy ID", Color(0xFF06B6D4), Modifier.weight(1f)) {
-                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("model id", ai.mid))
-                    Toast.makeText(ctx, "Copied " + ai.mid, Toast.LENGTH_SHORT).show()
-                }
+                GlassButton(if (ai.live) "Chat" else "Open site", Color(0xFF8B5CF6), Modifier.weight(1f)) { openUrl(ctx, ai.url) }
+                GlassButton("Copy ID", Color(0xFF06B6D4), Modifier.weight(1f)) { copyText(ctx, ai.mid) }
             }
         }
     }
 }
+
+// ---------- Main ----------
 
 @Composable
 fun HubScreen(vm: HubViewModel = viewModel()) {
@@ -595,6 +868,8 @@ fun HubScreen(vm: HubViewModel = viewModel()) {
     var genre by remember { mutableStateOf("All") }
     var sort by remember { mutableFloatStateOf(0f) }
     var sel by remember { mutableStateOf<Ai?>(null) }
+    var open by remember { mutableStateOf<Ai?>(null) }
+    val listState = rememberLazyListState()
 
     val list = remember(all, q, genre, sort) {
         val ql = q.trim().lowercase()
@@ -605,44 +880,61 @@ fun HubScreen(vm: HubViewModel = viewModel()) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        LiquidBackground()
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            Header(all.size, status, loading) { vm.refresh() }
-            Box(Modifier.fillMaxWidth().height(3.dp)) {
-                if (loading) {
-                    LinearProgressIndicator(Modifier.fillMaxSize(), color = Color(0xFFA78BFA), trackColor = Color.Transparent)
-                }
-            }
-            SearchBar(q) { q = it }
-            Spacer(Modifier.height(10.dp))
-            GenreChips(genre) { genre = it }
-            Spacer(Modifier.height(6.dp))
-            SortBar(sort) { sort = it }
-            val nav = WindowInsets.navigationBars.asPaddingValues()
-            LazyColumn(
-                contentPadding = PaddingValues(
-                    start = 20.dp, end = 20.dp, top = 8.dp,
-                    bottom = nav.calculateBottomPadding() + 24.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (list.isEmpty()) {
-                    item {
-                        Text(
-                            "No AI matches your filter", color = Color.White.copy(alpha = 0.6f),
-                            textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(40.dp)
-                        )
+        Crossfade(targetState = open, animationSpec = tween(350), label = "nav") { o ->
+            if (o == null) {
+                Box(Modifier.fillMaxSize()) {
+                    LiquidBackground()
+                    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                        Header(all.size, status, loading) { vm.refresh() }
+                        Box(Modifier.fillMaxWidth().height(3.dp)) {
+                            if (loading) {
+                                LinearProgressIndicator(Modifier.fillMaxSize(), color = Color(0xFFA78BFA), trackColor = Color.Transparent)
+                            }
+                        }
+                        SearchBar(q) { q = it }
+                        Spacer(Modifier.height(10.dp))
+                        GenreChips(genre) { genre = it }
+                        Spacer(Modifier.height(6.dp))
+                        SortBar(sort) { sort = it }
+                        val nav = WindowInsets.navigationBars.asPaddingValues()
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(
+                                start = 20.dp, end = 20.dp, top = 8.dp,
+                                bottom = nav.calculateBottomPadding() + 24.dp
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (list.isEmpty()) {
+                                item {
+                                    Text(
+                                        "No AI matches your filter", color = Color.White.copy(alpha = 0.6f),
+                                        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(40.dp)
+                                    )
+                                }
+                            }
+                            itemsIndexed(list, key = { _, a -> a.id }) { i, a ->
+                                AiCard(a, i, Modifier.animateItemPlacement(), onLong = { sel = a }, onClick = { open = a })
+                            }
+                            item {
+                                Text(
+                                    "Tap an AI to open it. Long-press for details. Ratings are approximate; live models come from OpenRouter.",
+                                    color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp, textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp)
+                                )
+                            }
+                        }
                     }
                 }
-                itemsIndexed(list, key = { _, a -> a.id }) { i, a ->
-                    AiCard(a, i, Modifier.animateItemPlacement()) { sel = a }
-                }
-                item {
-                    Text(
-                        "Smart / Speed are approximate editorial ratings. Live models come from OpenRouter.",
-                        color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp, textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(12.dp)
-                    )
+            } else {
+                val app = appFor(o)
+                if (app != null) {
+                    Box(Modifier.fillMaxSize()) {
+                        LiquidBackground()
+                        AppScreen(o, app, { open = null }, { sel = o })
+                    }
+                } else {
+                    ThemeScreen(o, { open = null }, { sel = o })
                 }
             }
         }
